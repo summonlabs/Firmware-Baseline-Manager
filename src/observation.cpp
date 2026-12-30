@@ -135,21 +135,6 @@ bool read_timestamp(json::ObjectReader& reader, std::string_view key, Timestamp&
   return true;
 }
 
-bool read_optional_timestamp(json::ObjectReader& reader, std::string_view key, Timestamp& out,
-                             Diagnostics& diagnostics) {
-  const json::Value* value = reader.optional(key, json::Type::String);
-  if (value == nullptr) {
-    return false;
-  }
-  Result<Timestamp> parsed = Timestamp::parse_rfc3339(value->as_string(), reader.child_path(key));
-  if (!parsed.has_value()) {
-    diagnostics.add(parsed.error());
-    return false;
-  }
-  out = parsed.take();
-  return true;
-}
-
 // --- validators -------------------------------------------------------------
 
 template <class Id>
@@ -234,8 +219,7 @@ Status HardwareObservation::validate(std::string_view path, Diagnostics& diagnos
   validate_identity(evidence, json::join_path(path, "evidence"), "evidence", local);
   validate_identity(asset, json::join_path(path, "asset"), "asset", local);
   hardware.validate(json::join_path(path, "hardware"), local);
-  validate_scalar(hardware_generation, json::join_path(path, "hardware_generation"),
-                  "hardware_generation", local);
+  // The generation is optional: evidence that states none is complete evidence.
   validate_scalar(sequence, json::join_path(path, "sequence"), "sequence", local);
   validate_timestamp(observed_at, json::join_path(path, "observed_at"), "observed_at", local);
   validate_scalar(reporter, json::join_path(path, "reporter"), "reporter", local);
@@ -248,7 +232,9 @@ json::Value HardwareObservation::to_json() const {
   object.emplace_back("evidence", json::Value{evidence.value()});
   object.emplace_back("asset", json::Value{asset.value()});
   object.emplace_back("hardware", hardware.to_json());
-  object.emplace_back("hardware_generation", json::Value{hardware_generation.value()});
+  if (hardware_generation.is_set()) {
+    object.emplace_back("hardware_generation", json::Value{hardware_generation.value()});
+  }
   object.emplace_back("sequence", json::Value{sequence.value()});
   object.emplace_back("observed_at", json::Value{observed_at.to_rfc3339()});
   object.emplace_back("reporter", json::Value{reporter.value()});
@@ -273,7 +259,7 @@ Result<HardwareObservation> HardwareObservation::from_json(const json::Value& va
       diagnostics.add(parsed.error());
     }
   }
-  read_scalar(reader, "hardware_generation", observation.hardware_generation, diagnostics);
+  read_optional_scalar(reader, "hardware_generation", observation.hardware_generation, diagnostics);
   read_scalar(reader, "sequence", observation.sequence, diagnostics);
   read_timestamp(reader, "observed_at", observation.observed_at, diagnostics);
   read_scalar(reader, "reporter", observation.reporter, diagnostics);
@@ -297,8 +283,7 @@ Status FirmwareObservation::validate(std::string_view path, Diagnostics& diagnos
   validate_identity(component, json::join_path(path, "component"), "component", local);
   // version is deliberately optional: an observed component whose version was
   // not determined is a complete, valid observation.
-  validate_scalar(firmware_generation, json::join_path(path, "firmware_generation"),
-                  "firmware_generation", local);
+  // The generation is optional: evidence that states none is complete evidence.
   validate_scalar(sequence, json::join_path(path, "sequence"), "sequence", local);
   validate_timestamp(observed_at, json::join_path(path, "observed_at"), "observed_at", local);
   validate_scalar(reporter, json::join_path(path, "reporter"), "reporter", local);
@@ -314,7 +299,9 @@ json::Value FirmwareObservation::to_json() const {
   if (version.has_value()) {
     object.emplace_back("version", json::Value{version->to_string()});
   }
-  object.emplace_back("firmware_generation", json::Value{firmware_generation.value()});
+  if (firmware_generation.is_set()) {
+    object.emplace_back("firmware_generation", json::Value{firmware_generation.value()});
+  }
   object.emplace_back("sequence", json::Value{sequence.value()});
   object.emplace_back("observed_at", json::Value{observed_at.to_rfc3339()});
   object.emplace_back("reporter", json::Value{reporter.value()});
@@ -342,7 +329,7 @@ Result<FirmwareObservation> FirmwareObservation::from_json(const json::Value& va
       diagnostics.add(parsed.error());
     }
   }
-  read_scalar(reader, "firmware_generation", observation.firmware_generation, diagnostics);
+  read_optional_scalar(reader, "firmware_generation", observation.firmware_generation, diagnostics);
   read_scalar(reader, "sequence", observation.sequence, diagnostics);
   read_timestamp(reader, "observed_at", observation.observed_at, diagnostics);
   read_scalar(reader, "reporter", observation.reporter, diagnostics);

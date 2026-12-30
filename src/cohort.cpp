@@ -199,6 +199,15 @@ void validate_timestamp(const Timestamp& value, std::string_view path, std::stri
 // content digest, and it is never read as authority for a non-draft cohort.
 bool digest_is_absent(const Digest& digest) { return digest == Digest{}; }
 
+// True for a draft, and for a cohort that was cancelled while it was one: it was
+// never authorized, so there is no authorization to state.
+bool never_authorized(const Cohort& cohort) {
+  return cohort.state == CohortState::Draft ||
+         (cohort.state == CohortState::Cancelled && digest_is_absent(cohort.baseline_digest) &&
+          !cohort.policy_generation.is_set() && !cohort.authorized_epoch.is_set() &&
+          !cohort.plan.is_set());
+}
+
 std::string scalar_text(std::uint64_t value, bool is_set) {
   return is_set ? std::to_string(value) : std::string{"<unset>"};
 }
@@ -374,7 +383,7 @@ Status Cohort::validate(std::string_view path, Diagnostics& diagnostics) const {
       local.add(ErrorCode::SchemaInconsistentDocument, "plan must be absent for a draft",
                 json::join_path(path, "plan"));
     }
-  } else {
+  } else if (!never_authorized(*this)) {
     if (digest_is_absent(baseline_digest)) {
       local.add(ErrorCode::SchemaMissingField,
                 "baseline_digest is required when state is not draft",
@@ -394,7 +403,8 @@ json::Value Cohort::to_json() const {
   object.emplace_back("id", json::Value{id.value()});
   object.emplace_back("baseline", json::Value{baseline.value()});
   object.emplace_back("baseline_generation", json::Value{baseline_generation.value()});
-  if (state != CohortState::Draft) {
+  const bool authorized = !never_authorized(*this);
+  if (authorized) {
     object.emplace_back("baseline_digest", json::Value{digest_to_hex(baseline_digest)});
     object.emplace_back("policy_generation", json::Value{policy_generation.value()});
     object.emplace_back("authorized_epoch", json::Value{authorized_epoch.value()});
@@ -409,7 +419,7 @@ json::Value Cohort::to_json() const {
     member_array.push_back(json::Value{member.value()});
   }
   object.emplace_back("members", json::Value{std::move(member_array)});
-  if (state != CohortState::Draft && plan.is_set()) {
+  if (authorized && plan.is_set()) {
     object.emplace_back("plan", json::Value{plan.value()});
   }
   object.emplace_back("created_at", json::Value{created_at.to_rfc3339()});

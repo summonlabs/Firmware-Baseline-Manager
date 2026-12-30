@@ -234,9 +234,20 @@ void run_sequence(std::uint64_t seed, std::size_t steps) {
           continue;
         }
         if (candidate.state == CohortState::Draft) {
+          // Only a published baseline is authority, and only for the generation the
+          // cohort was created over.
+          const Baseline* baseline =
+              manager.value()->snapshot().baselines.find(candidate.baseline);
+          REQUIRE(baseline != nullptr);
+          const bool current = baseline->generation == candidate.baseline_generation;
+          const bool authoritative = current && baseline->state == BaselineState::Published;
           auto authorized = manager.value()->authorize_cohort(id, candidate.revision,
                                                               context_at(now, "req-authorize"));
-          CHECK(authorized.has_value());
+          CHECK_EQ(authorized.has_value(), authoritative);
+          if (!authorized.has_value()) {
+            CHECK_EQ(authorized.error().code(), current ? ErrorCode::PolicyNoApplicableBaseline
+                                                        : ErrorCode::AuthorityStaleGeneration);
+          }
         } else if (candidate.state == CohortState::Authorized ||
                    candidate.state == CohortState::Active) {
           EvaluationRequest request;

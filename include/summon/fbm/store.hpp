@@ -129,7 +129,8 @@ struct StoreOptions {
   // When false, opening a non-existent directory fails instead of creating it.
   bool create_if_missing = false;
   // When false, the store is opened without the cross-process writer lock. Only
-  // read-only inspection uses this.
+  // read-only inspection uses this: such a store touches no file and refuses a
+  // commit.
   bool take_writer_lock = true;
 };
 

@@ -14,7 +14,7 @@ not described here is rejected as an unknown field; nothing is accepted by guess
 | Digest | JSON string of exactly 64 lower-case hexadecimal characters |
 | Firmware version | JSON string parsed by `FirmwareVersion::parse` |
 | Expiry | Exactly one of `"expires_at": "<timestamp>"` or `"expires": "never"` |
-| Freshness bound | Exactly one of `"max_age_nanos": <int>` or `"unbounded": true` |
+| Freshness bound | Exactly one of `"max_age_nanos": <int>` or `"unbounded": true`; an age of 0 is the shortest bound, not an absent one |
 
 ### Version range
 
@@ -37,8 +37,8 @@ required exactly when `min` is present, and `max_inclusive` exactly when `max` i
 }
 ```
 
-`model` and `revision` are optional and mean *not observed* when absent. `capabilities_observed`
-is required. `capabilities` is optional and defaults to the empty set; it is only meaningful when
+`revision` is optional and means *not observed* when absent. `model` and `capabilities_observed`
+are required. `capabilities` is optional and defaults to the empty set; it is only meaningful when
 `capabilities_observed` is true, and validation rejects a non-empty `capabilities` with
 `capabilities_observed` false as an impossible combination.
 
@@ -153,7 +153,8 @@ exactly this object.
 ```
 
 `version` is **omitted** when the component was observed but its version was not determined. That
-absence is meaningful and is never replaced by the approved version or by zero.
+absence is meaningful and is never replaced by the approved version or by zero. `firmware_generation`,
+and `hardware_generation` of a hardware observation, are omitted when the observer stated none.
 
 ### Observation log
 
@@ -200,8 +201,9 @@ must be absent otherwise.
 
 `state` is one of `draft`, `authorized`, `active`, `paused`, `completed`, `rolled_back`,
 `cancelled`. `baseline_digest`, `policy_generation`, `authorized_epoch`, and `plan` are required
-exactly when `state` is not `draft`, and must be absent for a draft. `members` is sorted, unique,
-and non-empty. `last_promoted_at` is optional.
+exactly when the cohort was authorized: they must be absent for a draft, and a cohort that was
+cancelled as a draft states none of the four. `members` is sorted, unique, and non-empty.
+`last_promoted_at` is optional.
 
 ### Authority binding
 

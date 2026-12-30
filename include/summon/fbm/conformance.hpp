@@ -97,15 +97,15 @@ struct DriftResidual {
 struct ComponentEvaluation {
   FirmwareComponentId component;
   FirmwareVersion required;
-  std::optional<FirmwareVersion> observed;
+  std::optional<FirmwareVersion> observed{};
   bool evidence_present = false;
   bool evidence_fresh = false;
   bool conformant = false;
   bool has_version_delta = false;
   std::int64_t version_delta = 0;
-  Timestamp observed_at;
-  ObservationSequence observation_sequence;
-  EvidenceId evidence;
+  Timestamp observed_at{};
+  ObservationSequence observation_sequence{};
+  EvidenceId evidence{};
 
   json::Value to_json() const;
 };

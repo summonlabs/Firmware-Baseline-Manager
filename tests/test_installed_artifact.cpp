@@ -111,12 +111,20 @@ FBM_TEST(installed_cli_output_is_deterministic_for_the_same_store) {
   REQUIRE(init.started);
   CHECK_EQ(init.exit_code, 0);
 
+  // Opening a store is a commit of its own, so the same store is given to each run
+  // as a copy.
+  const std::filesystem::path copy = scratch / "copy";
+  std::filesystem::create_directories(copy);
+  for (const auto& entry : std::filesystem::directory_iterator(store)) {
+    std::filesystem::copy_file(entry.path(), copy / entry.path().filename());
+  }
   ToolRun first = cli({"--store", store.string(), "--at", "2026-02-01T00:00:00.000000000Z", "status"},
                       scratch, "first");
   REQUIRE(first.started);
-  ToolRun second = cli({"--store", store.string(), "--at", "2026-02-01T00:00:00.000000000Z", "status"},
+  ToolRun second = cli({"--store", copy.string(), "--at", "2026-02-01T00:00:00.000000000Z", "status"},
                        scratch, "second");
   REQUIRE(second.started);
-  CHECK_EQ(first.exit_code, second.exit_code);
+  CHECK_EQ(first.exit_code, 0);
+  CHECK_EQ(second.exit_code, 0);
   CHECK_EQ(first.standard_output, second.standard_output);
 }

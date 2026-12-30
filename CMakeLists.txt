@@ -167,6 +167,10 @@ if(MSVC)
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 
+# The writers of the library serialize on a mutex.
+find_package(Threads REQUIRED)
+target_link_libraries(fbm PUBLIC Threads::Threads)
+
 fbm_strict_warnings(fbm)
 fbm_sanitizers(fbm)
 
@@ -176,6 +180,9 @@ fbm_sanitizers(fbm)
 add_executable(fbm_cli apps/fbm_main.cpp)
 set_target_properties(fbm_cli PROPERTIES OUTPUT_NAME fbm EXPORT_NAME FirmwareBaselineManagerCli)
 target_link_libraries(fbm_cli PRIVATE fbm)
+if(WIN32)
+  target_link_libraries(fbm_cli PRIVATE shell32)
+endif()
 fbm_strict_warnings(fbm_cli)
 fbm_sanitizers(fbm_cli)
 
@@ -238,6 +245,27 @@ if(BUILD_TESTING)
   set_tests_properties(fbm.unit PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
     ENVIRONMENT "FBM_TEST_SCRATCH=$<SHELL_PATH:${CMAKE_CURRENT_BINARY_DIR}/test-scratch>")
+
+  # One program for each promise of the README. Every case works in a folder of
+  # its own.
+  foreach(subject IN ITEMS policy evidence cohort store tool)
+    set(contract test_contract_${subject})
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/${contract}.cpp")
+      continue()
+    endif()
+    add_executable(${contract} tests/test_main.cpp tests/contract/${contract}.cpp)
+    target_include_directories(${contract} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    target_link_libraries(${contract} PRIVATE fbm)
+    target_compile_definitions(${contract} PRIVATE
+      FBM_CLI_PATH="${FBM_TEST_BINARY_DIR}/$<TARGET_FILE_NAME:fbm_cli>")
+    add_dependencies(${contract} fbm_cli)
+    fbm_strict_warnings(${contract})
+    fbm_sanitizers(${contract})
+    add_test(NAME fbm.contract.${subject} COMMAND ${contract})
+    set_tests_properties(fbm.contract.${subject} PROPERTIES
+      WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+      ENVIRONMENT "FBM_TEST_SCRATCH=$<SHELL_PATH:${CMAKE_CURRENT_BINARY_DIR}/contract-scratch-${subject}>")
+  endforeach()
 
   # A library built with a sanitizer links only into a consumer built with it,
   # so the consumer of the installed package is given the same flags.

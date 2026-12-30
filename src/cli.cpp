@@ -83,6 +83,15 @@ Outcome<T> outcome_fail(std::string message) {
 // goes to the streams the caller supplied.
 // ---------------------------------------------------------------------------
 
+// An argument that names a file. Arguments are UTF-8, as every text of this tool
+// is; one that is not is taken the way the host spells it.
+std::filesystem::path path_argument(const std::string& text) {
+  if (json::parse(json::write_canonical(json::Value{text})).has_value()) {
+    return std::filesystem::path{std::u8string{text.begin(), text.end()}};
+  }
+  return std::filesystem::path{text};
+}
+
 struct RunState {
   std::ostream* out = nullptr;
   std::ostream* err = nullptr;
@@ -915,7 +924,7 @@ Outcome<bool> check_detached_signature(RunState& state, const CommandArgs& args,
         "a detached signature was supplied but no signing key is configured, so the signature "
         "cannot be verified");
   }
-  auto signature_text = read_text_file(std::filesystem::path{*signature_path});
+  auto signature_text = read_text_file(path_argument(*signature_path));
   if (!signature_text.has_value()) {
     return outcome_fail<bool>(signature_text.error().to_string());
   }
@@ -947,7 +956,7 @@ int handle_policy_export(RunState& state, const CommandArgs& args) {
   const PolicyDocument document = manager.value()->export_policy_document();
   const std::string canonical = json::write_canonical(document.to_json());
   Status written =
-      platform::write_file_flushed(std::filesystem::path{out_path.value.value()}, canonical);
+      platform::write_file_flushed(path_argument(out_path.value.value()), canonical);
   if (!written.has_value()) {
     return report_rejection(state, written.error());
   }
@@ -979,7 +988,7 @@ int handle_policy_apply(RunState& state, const CommandArgs& args) {
   if (!manager.has_value()) {
     return report_rejection(state, manager.error());
   }
-  auto content = read_text_file(std::filesystem::path{file.value.value()});
+  auto content = read_text_file(path_argument(file.value.value()));
   if (!content.has_value()) {
     return report_rejection(state, content.error());
   }
@@ -1012,7 +1021,7 @@ int handle_baseline_define(RunState& state, const CommandArgs& args) {
   if (!manager.has_value()) {
     return report_rejection(state, manager.error());
   }
-  auto content = read_text_file(std::filesystem::path{file.value.value()});
+  auto content = read_text_file(path_argument(file.value.value()));
   if (!content.has_value()) {
     return report_rejection(state, content.error());
   }
@@ -1235,6 +1244,20 @@ int handle_observe(RunState& state, const CommandArgs& args) {
     return report_rejection(state, manager.error());
   }
   request.reporter = manager.value()->incarnation();
+  // Every run of this tool is an incarnation of its own. A repeated command line
+  // repeats the evidence of the run that was heard first, so it speaks for that one;
+  // whether the evidence is the same is decided on everything else.
+  const ObservationLog& observations = manager.value()->snapshot().observations;
+  if (request.has_hardware) {
+    if (const HardwareObservation* stored = observations.profile(request.asset);
+        stored != nullptr && stored->sequence == request.sequence) {
+      request.reporter = stored->reporter;
+    }
+  } else if (const FirmwareObservation* stored =
+                 observations.component(request.asset, request.component);
+             stored != nullptr && stored->sequence == request.sequence) {
+    request.reporter = stored->reporter;
+  }
   auto outcome = manager.value()->observe(request);
   if (!outcome.has_value()) {
     return report_rejection(state, outcome.error());
@@ -1743,6 +1766,7 @@ int handle_cohort_promote(RunState& state, const CommandArgs& args) {
   EvaluationRequest request;
   request.now = instant(state);
   request.gates = gates.value.value();
+  request.require_gates_open = true;
   auto gate = manager.value()->promote_cohort(id.value.value(), Revision{revision.value.value()},
                                               request,
                                               make_context(instant(state), std::nullopt, std::nullopt));
@@ -1928,7 +1952,7 @@ int handle_token_verify(RunState& state, const CommandArgs& args) {
   if (!store.has_value()) {
     return report_rejection(state, store.error());
   }
-  auto content = read_text_file(std::filesystem::path{token_file.value.value()});
+  auto content = read_text_file(path_argument(token_file.value.value()));
   if (!content.has_value()) {
     return report_rejection(state, content.error());
   }
@@ -1949,8 +1973,7 @@ int handle_token_verify(RunState& state, const CommandArgs& args) {
                          token.value().binding.request.to_string() + " is recorded",
                      std::string{"/request"}});
   }
-  if (!(recorded->mac == token.value().mac) ||
-      !(recorded->binding.subject_digest == token.value().binding.subject_digest)) {
+  if (recorded->to_string() != token.value().to_string()) {
     return report_rejection(
         state, Error{ErrorCode::AuthorityNotAuthorized,
                      "the presented authorization does not match the recorded authorization for "
@@ -2254,14 +2277,14 @@ int run_cli(const std::vector<std::string>& arguments, std::ostream& out, std::o
         if (value.empty()) {
           return report_usage(state, "option --store requires a non-empty directory");
         }
-        state.store = std::filesystem::path{value};
+        state.store = path_argument(value);
         continue;
       }
       if (token == "--key-file") {
         if (value.empty()) {
           return report_usage(state, "option --key-file requires a non-empty path");
         }
-        state.key_file = std::filesystem::path{value};
+        state.key_file = path_argument(value);
         continue;
       }
       auto parsed = parse_timestamp(value, "--at");

@@ -21,6 +21,16 @@
 
 #include "check.hpp"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace fbm_test {
 
 void report_failure(const char* file, int line, const std::string& message) {
@@ -43,9 +53,43 @@ std::filesystem::path scratch_root() {
   return std::filesystem::absolute(std::filesystem::path{"test-scratch"}, ec);
 }
 
+#if defined(_WIN32)
+namespace {
+
+void remove_wide_tree(const std::wstring& path) {
+  WIN32_FIND_DATAW found{};
+  const HANDLE search = FindFirstFileW((path + L"\\*").c_str(), &found);
+  if (search != INVALID_HANDLE_VALUE) {
+    do {
+      const std::wstring name = found.cFileName;
+      if (name == L"." || name == L"..") {
+        continue;
+      }
+      const std::wstring child = path + L"\\" + name;
+      if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        remove_wide_tree(child);
+      } else {
+        DeleteFileW(child.c_str());
+      }
+    } while (FindNextFileW(search, &found) != 0);
+    FindClose(search);
+  }
+  RemoveDirectoryW(path.c_str());
+}
+
+}  // namespace
+#endif
+
 void remove_tree(const std::filesystem::path& path) {
+#if defined(_WIN32)
+  // A folder may hold paths beyond the classic Windows limit, which the standard
+  // library does not remove (one implementation never returns from the attempt).
+  std::filesystem::path absolute = std::filesystem::absolute(path);
+  remove_wide_tree(L"\\\\?\\" + absolute.make_preferred().wstring());
+#else
   std::error_code ec;
   std::filesystem::remove_all(path, ec);
+#endif
 }
 
 std::filesystem::path scratch_directory(const std::string& name) {
@@ -62,6 +106,7 @@ std::filesystem::path scratch_directory(const std::string& name) {
 
 int main(int argc, char** argv) {
   std::string filter;
+  std::string only_case;
   bool list_only = false;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -69,8 +114,10 @@ int main(int argc, char** argv) {
       list_only = true;
     } else if (arg.rfind("--filter=", 0) == 0) {
       filter = arg.substr(9);
+    } else if (arg == "--case" && i + 1 < argc) {
+      only_case = argv[++i];
     } else if (arg == "--help") {
-      std::cout << "usage: fbm_tests [--list] [--filter=SUBSTRING]\n";
+      std::cout << "usage: fbm_tests [--list] [--filter=SUBSTRING] [--case NAME]\n";
       return 0;
     } else {
       std::cout << "unknown argument: " << arg << "\n";
@@ -86,7 +133,8 @@ int main(int argc, char** argv) {
       std::cout << name << "\n";
       continue;
     }
-    if (!filter.empty() && name.find(filter) == std::string::npos) {
+    if ((!filter.empty() && name.find(filter) == std::string::npos) ||
+        (!only_case.empty() && name != only_case)) {
       ++skipped;
       continue;
     }

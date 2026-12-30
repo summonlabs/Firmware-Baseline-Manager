@@ -51,10 +51,9 @@ Status sync_file(const std::filesystem::path& path);
 
 // Flushes a directory entry. A real fsync of the directory on POSIX; on Windows
 // the platform offers no supported directory flush, so this is a documented
-// no-op that returns success. Callers must not depend on it for correctness:
-// the store's A/B slot scheme keeps a rename that was not yet durable from
-// becoming authoritative, because the fence, not the rename, selects the
-// generation.
+// no-op that returns success. Windows writes the rename through instead
+// (MOVEFILE_WRITE_THROUGH), and the store flushes the directory after each of the
+// two renames of a commit.
 Status flush_directory(const std::filesystem::path& directory);
 
 // Atomically replaces destination with source. On success the destination

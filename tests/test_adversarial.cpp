@@ -73,26 +73,6 @@ void write_bytes(const std::filesystem::path& path, std::string_view data) {
   output.write(data.data(), static_cast<std::streamsize>(data.size()));
 }
 
-std::uint16_t read_u16(std::string_view bytes, std::size_t offset) {
-  std::uint16_t value = 0;
-  for (unsigned index = 0; index < 2; ++index) {
-    value |= static_cast<std::uint16_t>(
-                 static_cast<unsigned char>(bytes[offset + index]))
-             << (8u * index);
-  }
-  return value;
-}
-
-std::uint32_t read_u32(std::string_view bytes, std::size_t offset) {
-  std::uint32_t value = 0;
-  for (unsigned index = 0; index < 4; ++index) {
-    value |= static_cast<std::uint32_t>(
-                 static_cast<unsigned char>(bytes[offset + index]))
-             << (8u * index);
-  }
-  return value;
-}
-
 void write_u16(std::string& bytes, std::size_t offset, std::uint16_t value) {
   bytes[offset] = static_cast<char>(value & 0xFFu);
   bytes[offset + 1] = static_cast<char>((value >> 8) & 0xFFu);

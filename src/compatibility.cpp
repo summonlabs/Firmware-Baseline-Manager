@@ -117,11 +117,6 @@ std::string rule_name(const CompatibilityRule& rule) {
   return rule.id.is_set() ? rule.id.to_string() : std::string{"<unset>"};
 }
 
-// A JSON pointer for a field of a document that is not tied to a specific input
-// path. The empty base yields the pointer of the field as it appears in a
-// standalone document of this type.
-std::string field_path(std::string_view field) { return json::join_path(std::string_view{}, field); }
-
 // ---------------------------------------------------------------------------
 // JSON conversion helpers
 // ---------------------------------------------------------------------------
@@ -1205,6 +1200,19 @@ std::vector<RuleEvaluation> CompatibilityRuleSet::evaluate(
     std::string requirement_detail;
     const RequirementOutcome outcome =
         rule.requirement.evaluate(hardware, evidence, requirement_detail);
+    if (outcome == RequirementOutcome::Violated && !hardware.revision.is_set() &&
+        (rule.when_minimum_revision.is_set() || rule.when_maximum_revision.is_set())) {
+      // Whether the rule applies to this hardware is not established, so what it
+      // requires is not violated either.
+      evaluation.outcome = RuleOutcome::TriggerUnknown;
+      evaluation.detail = "rule \"" + name + "\": the hardware revision was not observed, so " +
+                          "whether it is inside the trigger revision bounds " +
+                          revision_trigger_summary(rule) +
+                          " is not determined and the rule can neither be applied nor dismissed; " +
+                          requirement_detail;
+      evaluations.push_back(std::move(evaluation));
+      continue;
+    }
     evaluation.requirement_outcome = outcome;
     switch (outcome) {
       case RequirementOutcome::Satisfied:

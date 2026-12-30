@@ -52,10 +52,6 @@ const CrashCase kCases[] = {
     {"after_fence_write", 2u, false, kCrashMarker},
 };
 
-std::string directory_for(const char* name) {
-  return scratch_directory(name).string();
-}
-
 }  // namespace
 
 FBM_TEST(recovery_every_commit_point_recovers_exactly_one_generation) {

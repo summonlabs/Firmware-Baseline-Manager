@@ -479,17 +479,26 @@ std::string HardwareSelector::to_string() const { return selector_summary(*this)
 // ComponentRequirement
 // ---------------------------------------------------------------------------
 
+// Build metadata and spelling carry no precedence, so an observed version that
+// differs from a listed one only in them is that version.
 bool ComponentRequirement::is_conformant(const FirmwareVersion& version) const {
-  return std::find(conformant_versions.begin(), conformant_versions.end(), version) !=
-         conformant_versions.end();
+  return std::any_of(
+      conformant_versions.begin(), conformant_versions.end(),
+      [&version](const FirmwareVersion& listed) { return same_precedence(listed, version); });
 }
 
 bool ComponentRequirement::is_rollback_target(const FirmwareVersion& version) const {
-  return std::find(rollback_targets.begin(), rollback_targets.end(), version) !=
-         rollback_targets.end();
+  return std::any_of(
+      rollback_targets.begin(), rollback_targets.end(),
+      [&version](const FirmwareVersion& listed) { return same_precedence(listed, version); });
 }
 
 Status ComponentRequirement::validate(std::string_view path, Diagnostics& diagnostics) const {
+  // The two lists of a document are compared by text, as they are written.
+  const auto states_conformant = [this](const FirmwareVersion& version) {
+    return std::find(conformant_versions.begin(), conformant_versions.end(), version) !=
+           conformant_versions.end();
+  };
   const std::string component_path = json::join_path(path, "component");
   if (!component.is_set()) {
     diagnostics.add(ErrorCode::SchemaMissingField, "component is required", component_path);
@@ -507,7 +516,7 @@ Status ComponentRequirement::validate(std::string_view path, Diagnostics& diagno
                         approved_version.to_string(),
                     conformant_path);
   } else {
-    if (!is_conformant(approved_version)) {
+    if (!states_conformant(approved_version)) {
       diagnostics.add(ErrorCode::SchemaInconsistentDocument,
                       "conformant does not contain the approved version " +
                           approved_version.to_string(),
@@ -540,7 +549,7 @@ Status ComponentRequirement::validate(std::string_view path, Diagnostics& diagno
         break;
       }
     }
-    if (is_conformant(rollback_targets[index])) {
+    if (states_conformant(rollback_targets[index])) {
       diagnostics.add(ErrorCode::SchemaInconsistentDocument,
                       "rollback target " + rollback_targets[index].to_string() +
                           " is also a conformant version; a version cannot be both the "

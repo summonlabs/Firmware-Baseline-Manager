@@ -61,8 +61,8 @@ version is not a promise that the version is still installed.
 
 Requirements: a C++20 compiler and CMake 3.25 or newer. There are no
 third-party dependencies; the library uses only the C++ standard library and,
-on Windows, the documented Win32 API for file locking, durable flushing, and
-child processes.
+on Windows, the documented Win32 API for file locking, durable flushing, child
+processes, and the command line of the tool.
 
     cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
     cmake --build build
@@ -77,9 +77,11 @@ Options:
 | `FBM_BUILD_BENCHMARKS` | `OFF` | Build the `fbm_bench` benchmark executable |
 | `BUILD_TESTING` | `ON` | Build the test suite and the two process harness executables |
 
-The test suite is a single executable, `fbm_tests`, plus a CTest packaging
-test that installs the library and builds an out-of-tree consumer against the
-installed package. `fbm_tests` accepts `--filter=SUBSTRING` and `--list`.
+The test suite is the executable `fbm_tests`, five contract programs
+(`test_contract_*`) that each hold the library to one part of this document, and
+a CTest packaging test that installs the library and builds an out-of-tree
+consumer against the installed package. Every test program accepts
+`--filter=SUBSTRING`, `--case NAME`, and `--list`.
 
 ---
 
@@ -262,8 +264,11 @@ A cohort is a staged rollout group. Creating it produces a draft. Authorizing
 it binds the cohort to the exact baseline generation, baseline content digest,
 policy generation, control epoch, and its own revision, and mints a plan
 identity. From that point on, any advance of the baseline generation, the
-baseline revision, the baseline digest, the policy generation, or the control
-epoch fences the authorization.
+baseline revision, the baseline digest, or the policy generation fences the
+authorization. The control epoch fences the tokens minted for the cohort: each
+of them is good only in the epoch it was minted in, while the cohort itself
+outlives a restart of the authority. A cohort is authorized only while its
+baseline is published at exactly the generation the cohort was created over.
 
 A promotion gate is evaluated from the exact per-asset states of the cohort
 members. The report retains the full count breakdown, the conformant ratio in
@@ -305,6 +310,9 @@ Three counters move independently and mean different things:
 Opening the store mints a new **`IncarnationId`**. Every authorization minted
 by a previous incarnation is fenced from that point on, which is how a stale
 asynchronous completion is refused rather than inherited.
+
+Repeating a request identity for the same grant returns the token that was
+granted; repeating it for another one is rejected.
 
 An authorization token binds to the scope, the baseline identity and
 generation, the baseline revision, the baseline content digest, the policy
@@ -391,7 +399,9 @@ distinguishes the two by comparing commit sequences rather than by presence.
 If no fence has ever been written, no generation has ever been authoritative.
 The store recovers as empty and reports that any slot present was not adopted,
 because a record that no fence names never becomes authority by being first on
-disk.
+disk. A slot that can only follow a fenced commit says that a fence was there
+and is lost; that, and a fence that cannot be read, is
+`RecoveryInconsistentState` as well.
 
 Staging files are removed on open and are never read as a source of truth.
 

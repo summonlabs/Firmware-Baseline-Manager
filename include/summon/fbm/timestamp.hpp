@@ -122,12 +122,12 @@ class FreshnessBound {
   FreshnessBound() = default;
 
   static FreshnessBound within(std::uint64_t max_age_nanos) {
-    return FreshnessBound{true, max_age_nanos};
+    return FreshnessBound{max_age_nanos, false};
   }
-  static FreshnessBound unbounded() { return FreshnessBound{true, 0u}; }
+  static FreshnessBound unbounded() { return FreshnessBound{0u, true}; }
 
   bool is_set() const noexcept { return set_; }
-  bool is_unbounded() const noexcept { return set_ && max_age_nanos_ == 0u; }
+  bool is_unbounded() const noexcept { return set_ && unbounded_; }
   std::uint64_t max_age_nanos() const noexcept { return max_age_nanos_; }
 
   // True when evidence observed at observed_at is too old at now. Evidence with
@@ -137,10 +137,11 @@ class FreshnessBound {
   friend bool operator==(const FreshnessBound&, const FreshnessBound&) = default;
 
  private:
-  FreshnessBound(bool set, std::uint64_t max_age_nanos)
-      : max_age_nanos_(max_age_nanos), set_(set) {}
+  FreshnessBound(std::uint64_t max_age_nanos, bool unbounded)
+      : max_age_nanos_(max_age_nanos), unbounded_(unbounded), set_(true) {}
 
   std::uint64_t max_age_nanos_ = 0u;
+  bool unbounded_ = false;
   bool set_ = false;
 };
 

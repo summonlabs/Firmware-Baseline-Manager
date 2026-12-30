@@ -86,6 +86,13 @@ Digest read_digest(std::string_view bytes, std::size_t offset) {
   return digest;
 }
 
+// A path as UTF-8, like every other text of this library. The narrow form of a
+// path does not exist for a name the active code page cannot spell.
+std::string path_text(const std::filesystem::path& path) {
+  const std::u8string text = path.u8string();
+  return std::string{text.begin(), text.end()};
+}
+
 Error error(ErrorCode code, std::string message, std::string path) {
   return Error{code, std::move(message), std::move(path)};
 }
@@ -326,7 +333,7 @@ Result<RecoveryInternal> recover_state(const StorePaths& paths, bool repair) {
                                  bytes.error().message());
       continue;
     }
-    auto frame = decode_record(bytes.value(), file.string());
+    auto frame = decode_record(bytes.value(), path_text(file));
     if (!frame.has_value()) {
       out.report.notes.push_back("slot " + std::to_string(slot) + " is not a valid record: " +
                                  frame.error().to_string());
@@ -353,38 +360,40 @@ Result<RecoveryInternal> recover_state(const StorePaths& paths, bool repair) {
     }
   }
 
-  const bool fence_exists = platform::is_regular_file(paths.fence_file);
+  // Only a fence the host reports as missing is a missing one. A fence that cannot
+  // be read now is not a store without a generation.
+  auto fence_bytes =
+      platform::read_file(paths.fence_file, kMaxRecordPayloadBytes + kRecordOverheadBytes);
+  const bool fence_exists =
+      fence_bytes.has_value() || fence_bytes.error().code() != ErrorCode::IoNotFound;
   out.report.fence_present = fence_exists;
-
   if (fence_exists) {
-    auto fence_bytes =
-        platform::read_file(paths.fence_file, kMaxRecordPayloadBytes + kRecordOverheadBytes);
     if (!fence_bytes.has_value()) {
       return error(ErrorCode::RecoveryInconsistentState,
                    "the fence file exists but could not be read: " +
                        fence_bytes.error().message(),
-                   paths.fence_file.string());
+                   path_text(paths.fence_file));
     }
-    auto fence = decode_record(fence_bytes.value(), paths.fence_file.string());
+    auto fence = decode_record(fence_bytes.value(), path_text(paths.fence_file));
     if (!fence.has_value()) {
       out.report.notes.push_back("fence is not a valid record: " + fence.error().to_string());
       return error(ErrorCode::RecoveryInconsistentState,
                    "the fence record is not decodable, so no generation can be established: " +
                        fence.error().to_string(),
-                   paths.fence_file.string());
+                   path_text(paths.fence_file));
     }
     if (fence.value().record_kind != kRecordKindFence) {
       out.report.notes.push_back("fence holds record kind " +
                                  std::to_string(fence.value().record_kind) + ", not a fence");
       return error(ErrorCode::RecoveryInconsistentState,
                    "the fence file does not hold a fence record",
-                   paths.fence_file.string());
+                   path_text(paths.fence_file));
     }
     if (fence.value().payload.size() != kSha256DigestBytes) {
       return error(ErrorCode::RecoveryInconsistentState,
                    "the fence payload is " + std::to_string(fence.value().payload.size()) +
                        " bytes, expected " + std::to_string(kSha256DigestBytes),
-                   paths.fence_file.string());
+                   path_text(paths.fence_file));
     }
 
     out.report.fence_valid = true;
@@ -393,7 +402,7 @@ Result<RecoveryInternal> recover_state(const StorePaths& paths, bool repair) {
       return error(ErrorCode::RecoveryInconsistentState,
                    "the fence names slot " + std::to_string(fence.value().slot) +
                        ", which is not one of the two slots",
-                   paths.fence_file.string());
+                   path_text(paths.fence_file));
     }
     out.report.active_slot = active;
 
@@ -402,7 +411,7 @@ Result<RecoveryInternal> recover_state(const StorePaths& paths, bool repair) {
       return error(ErrorCode::RecoveryInconsistentState,
                    "the fence names slot " + std::to_string(active) +
                        " but that slot does not hold a valid snapshot",
-                   paths.fence_file.string());
+                   path_text(paths.fence_file));
     }
 
     const RecordFrame& frame = slot_frames[active];
@@ -411,22 +420,22 @@ Result<RecoveryInternal> recover_state(const StorePaths& paths, bool repair) {
                    "the fenced digest " + digest_to_hex(expected) +
                        " does not match slot " + std::to_string(active) + " digest " +
                        digest_to_hex(frame.payload_digest),
-                   paths.fence_file.string());
+                   path_text(paths.fence_file));
     }
     if (!(frame.commit_sequence == fence.value().commit_sequence) ||
         !(frame.control_epoch == fence.value().control_epoch)) {
       return error(ErrorCode::RecoveryInconsistentState,
                    "the fence and slot " + std::to_string(active) +
                        " disagree about the commit sequence or control epoch",
-                   paths.fence_file.string());
+                   path_text(paths.fence_file));
     }
 
-    auto snapshot = parse_snapshot_payload(frame.payload, paths.slot_file(active).string());
+    auto snapshot = parse_snapshot_payload(frame.payload, path_text(paths.slot_file(active)));
     if (!snapshot.has_value()) {
       return error(ErrorCode::RecoveryInconsistentState,
                    "the fenced snapshot payload is not a valid snapshot: " +
                        snapshot.error().to_string(),
-                   paths.slot_file(active).string());
+                   path_text(paths.slot_file(active)));
     }
 
     // The inactive slot normally holds the previous generation, which is a
@@ -454,6 +463,19 @@ Result<RecoveryInternal> recover_state(const StorePaths& paths, bool repair) {
     out.digest = expected;
     out.has_generation = true;
     return out;
+  }
+
+  // The first commit goes into slot 0 with sequence 1, and only a fence lets a
+  // second one follow. A later record therefore says that there was a fence and
+  // that it is gone; what it named cannot be told from here.
+  for (unsigned slot = 0; slot < 2; ++slot) {
+    if (slot_valid[slot] && (slot != 0u || slot_frames[slot].commit_sequence > CommitSequence::first())) {
+      return error(ErrorCode::RecoveryInconsistentState,
+                   "slot " + std::to_string(slot) + " holds commit sequence " +
+                       std::to_string(slot_frames[slot].commit_sequence.value_or(0u)) +
+                       ", which only follows a fenced commit, but the fence is missing",
+                   path_text(paths.fence_file));
+    }
   }
 
   // No fence has ever been published, so no generation has ever been
@@ -502,7 +524,7 @@ Result<std::unique_ptr<DurableStore>> DurableStore::open(const StoreOptions& opt
     if (!options.create_if_missing) {
       return error(ErrorCode::IoNotFound,
                    "store directory does not exist and create_if_missing is false",
-                   store->paths_.directory.string());
+                   path_text(store->paths_.directory));
     }
     Status created = platform::ensure_directory(store->paths_.directory);
     if (!created.has_value()) {
@@ -518,7 +540,8 @@ Result<std::unique_ptr<DurableStore>> DurableStore::open(const StoreOptions& opt
     store->lock_ = lock.take();
   }
 
-  auto recovered = recover_state(store->paths_, true);
+  // Without the lock a staging file may be the one a writer is about to publish.
+  auto recovered = recover_state(store->paths_, options.take_writer_lock);
   if (!recovered.has_value()) {
     return recovered.error();
   }
@@ -528,24 +551,41 @@ Result<std::unique_ptr<DurableStore>> DurableStore::open(const StoreOptions& opt
   store->active_slot_known_ = recovered.value().has_generation;
   store->active_slot_ = recovered.value().report.active_slot;
 
-  return std::move(store);
+  return store;
 }
 
 Result<RecoveryReport> DurableStore::inspect(const std::filesystem::path& directory) {
   const StorePaths paths = StorePaths::for_directory(directory);
   if (!platform::is_directory(paths.directory)) {
-    return error(ErrorCode::IoNotFound, "store directory does not exist", paths.directory.string());
+    return error(ErrorCode::IoNotFound, "store directory does not exist", path_text(paths.directory));
   }
-  auto recovered = recover_state(paths, false);
-  if (!recovered.has_value()) {
-    return recovered.error();
+  // The slots and the fence are read one after the other while a writer may be
+  // committing. A failure counts only when the fence stayed what it was.
+  const auto read_fence = [&paths]() {
+    auto bytes =
+        platform::read_file(paths.fence_file, kMaxRecordPayloadBytes + kRecordOverheadBytes);
+    return bytes.has_value() ? bytes.take() : std::string{};
+  };
+  while (true) {
+    const std::string before = read_fence();
+    auto recovered = recover_state(paths, false);
+    if (recovered.has_value()) {
+      return recovered.take().report;
+    }
+    if (read_fence() == before) {
+      return recovered.error();
+    }
   }
-  return recovered.take().report;
 }
 
 DurableStore::~DurableStore() = default;
 
 Result<CommitOutcome> DurableStore::commit(Snapshot next) {
+  if (!lock_.is_held()) {
+    return error(ErrorCode::IoLockFailed,
+                 "the store was opened without the writer lock, so it cannot be written",
+                 path_text(paths_.lock_file));
+  }
   CommitSequence next_sequence;
   ControlEpoch next_epoch;
 
@@ -602,17 +642,17 @@ Result<CommitOutcome> DurableStore::commit(Snapshot next) {
   if (!staged_bytes.has_value()) {
     return staged_bytes.error();
   }
-  auto staged_frame = decode_record(staged_bytes.value(), staging.string());
+  auto staged_frame = decode_record(staged_bytes.value(), path_text(staging));
   if (!staged_frame.has_value()) {
     return staged_frame.error();
   }
   if (!(staged_frame.value().payload_digest == digest)) {
     return error(ErrorCode::FormatDigestMismatch,
                  "staged record digest does not match the snapshot being committed",
-                 staging.string());
+                 path_text(staging));
   }
   {
-    auto staged_snapshot = parse_snapshot_payload(staged_frame.value().payload, staging.string());
+    auto staged_snapshot = parse_snapshot_payload(staged_frame.value().payload, path_text(staging));
     if (!staged_snapshot.has_value()) {
       return staged_snapshot.error();
     }
@@ -626,6 +666,10 @@ Result<CommitOutcome> DurableStore::commit(Snapshot next) {
   if (!published.has_value()) {
     return published.error();
   }
+  // The slot has to be where the fence will look for it before the fence names it.
+  if (Status flushed = platform::flush_directory(paths_.directory); !flushed.has_value()) {
+    return flushed.error();
+  }
 
   if (observer_ != nullptr) {
     observer_->on_commit_point(CommitPoint::AfterPublish);
@@ -638,21 +682,21 @@ Result<CommitOutcome> DurableStore::commit(Snapshot next) {
   if (!published_bytes.has_value()) {
     return published_bytes.error();
   }
-  auto published_frame = decode_record(published_bytes.value(), target.string());
+  auto published_frame = decode_record(published_bytes.value(), path_text(target));
   if (!published_frame.has_value()) {
     return published_frame.error();
   }
   if (!(published_frame.value().payload_digest == digest)) {
     return error(ErrorCode::FormatDigestMismatch,
                  "published record digest does not match the snapshot being committed",
-                 target.string());
+                 path_text(target));
   }
 
   if (observer_ != nullptr) {
     observer_->on_commit_point(CommitPoint::BeforeFenceWrite);
   }
 
-  const std::string fence_staging_path = (paths_.directory / kFenceStagingName).string();
+  const std::filesystem::path fence_staging_path = paths_.directory / kFenceStagingName;
   const std::string fence_payload_bytes = fence_payload(digest);
   const std::string fence_frame =
       encode_frame(kRecordKindFence, next_sequence, next_epoch, slot, fence_payload_bytes);
@@ -667,6 +711,7 @@ Result<CommitOutcome> DurableStore::commit(Snapshot next) {
     return fence_published.error();
   }
 
+  const Status fence_flushed = platform::flush_directory(paths_.directory);
   if (observer_ != nullptr) {
     observer_->on_commit_point(CommitPoint::AfterFenceWrite);
   }
@@ -684,6 +729,11 @@ Result<CommitOutcome> DurableStore::commit(Snapshot next) {
   recovery_.fence_valid = true;
   recovery_.unpublished_slot_present = false;
   recovery_.notes.clear();
+  if (!fence_flushed.has_value()) {
+    // The fence on disk names this commit, so the next one must not reuse its slot;
+    // it is not durable, so it is not reported as done.
+    return fence_flushed.error();
+  }
 
   CommitOutcome outcome;
   outcome.commit_sequence = next_sequence;
@@ -695,7 +745,7 @@ Result<CommitOutcome> DurableStore::commit(Snapshot next) {
 }
 
 Status DurableStore::reload() {
-  auto recovered = recover_state(paths_, true);
+  auto recovered = recover_state(paths_, lock_.is_held());
   if (!recovered.has_value()) {
     return recovered.error();
   }

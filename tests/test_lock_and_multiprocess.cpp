@@ -53,8 +53,6 @@ LockHolder start_holder(const std::filesystem::path& scratch, const std::string&
   return holder;
 }
 
-std::string directory_of(const char* name) { return scratch_directory(name).string(); }
-
 }  // namespace
 
 FBM_TEST(lock_a_peer_process_is_locked_out_while_another_holds_the_writer_lock) {

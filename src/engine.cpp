@@ -80,6 +80,49 @@ RollbackGeneration to_rollback_generation(BaselineGeneration generation) {
   return generation.is_set() ? RollbackGeneration{generation.value()} : RollbackGeneration{};
 }
 
+// The published baseline that would be authoritative for the profile if a hardware
+// revision nobody observed turned out to be in its scope.
+const Baseline* undecided_baseline(const BaselineRegistry& baselines,
+                                   const HardwareProfile& hardware, const Baseline* decided) {
+  if (hardware.revision.is_set()) {
+    return nullptr;
+  }
+  for (const auto& entry : baselines.items()) {
+    const Baseline& candidate = entry.second;
+    if (!candidate.is_authoritative_candidate() || candidate.covers(hardware) ||
+        (decided != nullptr && !(decided->generation < candidate.generation))) {
+      continue;
+    }
+    if (std::any_of(candidate.selectors.begin(), candidate.selectors.end(),
+                    [&hardware](const HardwareSelector& selector) {
+                      return selector.hardware_class == hardware.hardware_class &&
+                             (!selector.model.is_set() || selector.model == hardware.model);
+                    })) {
+      return &candidate;
+    }
+  }
+  return nullptr;
+}
+
+// Names every rule the given evaluations leave violated or undecided. Returns
+// whether one is violated.
+bool append_rule_blockers(const std::vector<RuleEvaluation>& evaluations,
+                          const std::string& combination, std::vector<std::string>& blockers) {
+  bool violated = false;
+  for (const RuleEvaluation& evaluation : evaluations) {
+    if (evaluation.outcome == RuleOutcome::Violated) {
+      violated = true;
+      blockers.push_back("rule " + evaluation.rule.to_string() + " is violated by the projected " +
+                         combination + " combination");
+    } else if (evaluation.outcome == RuleOutcome::Unverifiable ||
+               evaluation.outcome == RuleOutcome::TriggerUnknown) {
+      blockers.push_back("rule " + evaluation.rule.to_string() +
+                         " cannot be decided for the projected " + combination + " combination");
+    }
+  }
+  return violated;
+}
+
 }  // namespace
 
 Engine::Engine(std::shared_ptr<const Snapshot> snapshot) : snapshot_(std::move(snapshot)) {
@@ -128,13 +171,29 @@ Result<Engine::Resolution> Engine::resolve(const EvaluationRequest& request) con
   }
 
   const Baseline* baseline = authoritative.value();
+  if (const Baseline* undecided =
+          undecided_baseline(snapshot_->baselines, hardware, baseline);
+      undecided != nullptr) {
+    // The absence of a revision is not a determinate answer.
+    add_candidate(candidates, ConformanceState::Unknown, std::string{reason_code::kEvidenceMissing},
+                  "whether published baseline " + undecided->id.to_string() +
+                      " covers the asset is not established: the revision of its hardware (class " +
+                      hardware.hardware_class.to_string() + ", model " +
+                      hardware.model.to_string() + ") was not observed");
+    resolution.state = pick_candidate(candidates).state;
+    resolution.reason_code = pick_candidate(candidates).code;
+    resolution.reason = pick_candidate(candidates).reason;
+    return resolution;
+  }
   if (baseline == nullptr) {
     const bool class_known = std::any_of(
         snapshot_->baselines.items().begin(), snapshot_->baselines.items().end(),
         [&hardware](const auto& entry) {
           return entry.second.state == BaselineState::Published &&
-                 !entry.second.selectors.empty() &&
-                 entry.second.selectors.front().hardware_class == hardware.hardware_class;
+                 std::any_of(entry.second.selectors.begin(), entry.second.selectors.end(),
+                             [&hardware](const HardwareSelector& selector) {
+                               return selector.hardware_class == hardware.hardware_class;
+                             });
         });
     if (class_known) {
       add_candidate(candidates, ConformanceState::Unsupported,
@@ -163,7 +222,24 @@ Result<Engine::Resolution> Engine::resolve(const EvaluationRequest& request) con
                       std::to_string(request.evidence_floor.value()));
   }
 
-  const ComponentEvidenceMap evidence = snapshot_->observations.evidence_for(request.asset);
+  // Evidence at or below the floor is ignored, by the rules as well: what they see
+  // of such a component is that its version is not established.
+  ComponentEvidenceMap evidence = snapshot_->observations.evidence_for(request.asset);
+  const auto below_floor = [this, &request](const FirmwareComponentId& component) {
+    if (!request.evidence_floor.is_set() || !component.is_set()) {
+      return false;
+    }
+    const FirmwareObservation* observation =
+        snapshot_->observations.component(request.asset, component);
+    return observation != nullptr &&
+           (!observation->sequence.is_set() ||
+            observation->sequence.value() <= request.evidence_floor.value());
+  };
+  for (auto& entry : evidence) {
+    if (below_floor(entry.first)) {
+      entry.second.reset();
+    }
+  }
 
   // --- Governed components ---------------------------------------------------
   for (const ComponentRequirement& requirement : baseline->components) {
@@ -254,11 +330,8 @@ Result<Engine::Resolution> Engine::resolve(const EvaluationRequest& request) con
       evaluation.conformant = conformant;
       if (!same_precedence(observation->version.value(), requirement.approved_version)) {
         evaluation.has_version_delta = true;
-        evaluation.version_delta = observation->version.value() < requirement.approved_version
-                                       ? -version_distance(observation->version.value(),
-                                                           requirement.approved_version)
-                                       : version_distance(requirement.approved_version,
-                                                          observation->version.value());
+        evaluation.version_delta =
+            version_distance(requirement.approved_version, observation->version.value());
       }
       if (!conformant) {
         DriftResidual residual;
@@ -290,6 +363,15 @@ Result<Engine::Resolution> Engine::resolve(const EvaluationRequest& request) con
       continue;
     }
     const CompatibilityRule* rule = baseline->rules.find(evaluation.rule);
+    if (evaluation.outcome != RuleOutcome::Violated && rule != nullptr &&
+        (below_floor(rule->when_component) || below_floor(rule->requirement.component))) {
+      // The evidence exists and the floor excludes it, which is what is reported.
+      add_candidate(candidates, ConformanceState::Blocked, std::string{reason_code::kEvidenceFloor},
+                    "compatibility rule " + evaluation.rule.to_string() +
+                        " depends on evidence at or below the requested evidence floor of " +
+                        std::to_string(request.evidence_floor.value()));
+      continue;
+    }
     DriftResidual residual;
     residual.rule = evaluation.rule;
     residual.detail = evaluation.detail;
@@ -415,17 +497,22 @@ Result<Engine::Resolution> Engine::resolve(const EvaluationRequest& request) con
     if (!(cohort->baseline_generation == baseline->generation)) {
       continue;
     }
-    if (cohort->state == CohortState::Authorized || cohort->state == CohortState::Active ||
-        cohort->state == CohortState::Paused) {
-      pending_rollout = true;
-      rollout_cohorts.push_back(cohort->id);
+    // A cohort that is not running, and one a policy change has fenced, authorizes
+    // nothing that could still be pending.
+    if ((cohort->state != CohortState::Authorized && cohort->state != CohortState::Active &&
+         cohort->state != CohortState::Paused) ||
+        !(cohort->policy_generation == snapshot_->policy_generation)) {
+      continue;
     }
+    pending_rollout = true;
+    rollout_cohorts.push_back(cohort->id);
     for (const auto& entry : snapshot_->authorizations.items()) {
       const AuthorityBinding& binding = entry.second.binding;
       if (binding.scope != "cohort/" + cohort->id.to_string() + "/rollback") {
         continue;
       }
-      if (!(binding.baseline_generation == baseline->generation)) {
+      if (!(binding.baseline_generation == baseline->generation) ||
+          !(binding.policy_generation == snapshot_->policy_generation)) {
         continue;
       }
       pending_rollback = true;
@@ -690,6 +777,28 @@ Result<EligibilityVerdict> Engine::evaluate_rollout_eligibility(
     return out;
   }
 
+  // Compatibility of the resulting combination: every component the rollout moves
+  // is at its approved version, and every rule is evaluated for that.
+  if (const Baseline* baseline = snapshot_->baselines.find(verdict.baseline); baseline != nullptr) {
+    ComponentEvidenceMap projected = snapshot_->observations.evidence_for(request.asset);
+    for (const ComponentEvaluation& component : verdict.components) {
+      if (!component.conformant) {
+        projected[component.component] = component.required;
+      }
+    }
+    const bool violated = append_rule_blockers(
+        baseline->rules.evaluate(verdict.hardware, projected), "rollout", blockers);
+    if (!blockers.empty()) {
+      EligibilityVerdict out = start_eligibility(
+          request, verdict, violated ? Eligibility::NotEligible : Eligibility::Unknown,
+          std::string{violated ? reason_code::kRuleViolated : reason_code::kRuleUnverifiable},
+          violated ? "the projected rollout combination is not compatible under the authoritative "
+                     "baseline"
+                   : "the compatibility of the projected rollout combination cannot be decided");
+      out.blockers = std::move(blockers);
+      return out;
+    }
+  }
   EligibilityVerdict out = start_eligibility(
       request, verdict, Eligibility::Eligible, std::string{reason_code::kEligible},
       "the asset is drifted or pending rollout, every facility gate is open, and no blocker "
@@ -747,6 +856,14 @@ Result<EligibilityVerdict> Engine::evaluate_rollback_eligibility(
     out.blockers = std::move(blockers);
     return out;
   }
+  if (verdict.state == ConformanceState::Blocked) {
+    blockers.push_back("the conformance evaluation is blocked: " + verdict.reason);
+    EligibilityVerdict out = start_eligibility(request, verdict, Eligibility::NotEligible,
+                                               verdict.reason_code_value, verdict.reason);
+    out.blockers = std::move(blockers);
+    return out;
+  }
+
   if (!request.requested_rollback_target.has_value()) {
     blockers.push_back("no rollback target was requested");
     EligibilityVerdict out = start_eligibility(request, verdict, Eligibility::Unknown,
@@ -763,13 +880,13 @@ Result<EligibilityVerdict> Engine::evaluate_rollback_eligibility(
   bool target_known = false;
   bool already_at_target = false;
   bool target_is_currently_conformant = false;
-  std::optional<ComponentRequirement> governing;
+  std::vector<FirmwareComponentId> governing;
   for (const ComponentRequirement& requirement : baseline->components) {
     if (!requirement.is_rollback_target(target)) {
       continue;
     }
     target_known = true;
-    governing = requirement;
+    governing.push_back(requirement.component);
     const FirmwareObservation* observation =
         snapshot_->observations.component(request.asset, requirement.component);
     if (observation != nullptr && observation->version.has_value()) {
@@ -819,22 +936,14 @@ Result<EligibilityVerdict> Engine::evaluate_rollback_eligibility(
   }
 
   // Compatibility of the resulting combination: substitute the target version
-  // for the component and re-evaluate every rule.
+  // for every component that declares it and re-evaluate every rule.
   ComponentEvidenceMap projected = snapshot_->observations.evidence_for(request.asset);
-  projected[governing->component] = target;
+  for (const FirmwareComponentId& component : governing) {
+    projected[component] = target;
+  }
   const std::vector<RuleEvaluation> projected_rules =
       baseline->rules.evaluate(verdict.hardware, projected);
-  for (const RuleEvaluation& evaluation : projected_rules) {
-    if (evaluation.outcome == RuleOutcome::Violated) {
-      blockers.push_back("rule " + evaluation.rule.to_string() +
-                         " is violated by the projected rollback combination");
-    } else if (evaluation.outcome == RuleOutcome::Unverifiable ||
-               evaluation.outcome == RuleOutcome::TriggerUnknown) {
-      blockers.push_back("rule " + evaluation.rule.to_string() +
-                         " cannot be decided for the projected rollback combination");
-    }
-  }
-
+  append_rule_blockers(projected_rules, "rollback", blockers);
   if (!blockers.empty()) {
     EligibilityVerdict out = start_eligibility(request, verdict, Eligibility::NotEligible,
                                                std::string{reason_code::kRollbackTargetIncompatible},

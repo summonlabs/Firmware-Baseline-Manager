@@ -909,8 +909,8 @@ FBM_TEST(only_a_live_matching_grant_turns_drift_into_an_exception) {
     draft.scope.components = {FirmwareComponentId{"bmc"}};
     draft.expiry = expiry;
     draft.reason = "vendor erratum";
-    const std::string request = std::string{"req-"} + id;
-    return authority.manager->grant_exception(draft, context_at(authority.now, request.c_str()));
+    const std::string request_id = std::string{"req-"} + id;
+    return authority.manager->grant_exception(draft, context_at(authority.now, request_id.c_str()));
   };
 
   // Effective: an unexpired grant under the current policy generation.

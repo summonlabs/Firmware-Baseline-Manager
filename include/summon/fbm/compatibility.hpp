@@ -108,8 +108,9 @@ enum class RuleOutcome : std::uint8_t {
   Violated = 2,
   // The rule fired but the condition could not be decided from the evidence.
   Unverifiable = 3,
-  // The trigger component was observed but its version was not determined, so
-  // the rule can be neither applied nor dismissed.
+  // The trigger component was observed but its version was not determined, or the
+  // trigger bounds a hardware revision that was not observed, so the rule can be
+  // neither applied nor dismissed.
   TriggerUnknown = 4,
 };
 

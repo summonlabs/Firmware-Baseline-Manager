@@ -56,6 +56,45 @@ std::string cohort_scope(const CohortId& id, const char* action) {
   return "cohort/" + id.to_string() + "/" + action;
 }
 
+// An identity made of others has to fit the identifier rule as well. The readable
+// form is kept wherever it does; otherwise its digest names the same thing.
+std::string derived_identity(std::string text) {
+  if (text.size() <= kMaxIdentifierBytes) {
+    return text;
+  }
+  return "sha256." + digest_to_hex(Sha256::of(text));
+}
+
+// The answer an earlier try of the same request already got: the recorded token,
+// when it grants exactly what this request asks for under the authority that is
+// in force now. Only the commit and the instant of the first try may differ.
+const AuthorizationToken* recorded_grant(const Snapshot& snapshot,
+                                         const AuthorizationToken& token) {
+  const AuthorizationToken* recorded = snapshot.authorizations.find(token.binding.request);
+  if (recorded == nullptr) {
+    return nullptr;
+  }
+  AuthorityBinding aligned = token.binding;
+  aligned.commit_sequence = recorded->binding.commit_sequence;
+  aligned.issued_at = recorded->binding.issued_at;
+  return aligned.to_string() == recorded->binding.to_string() ? recorded : nullptr;
+}
+
+// True when a stored baseline already is what a document states. Generation,
+// revision and the two instants of a stored baseline are the store's own; a
+// document that states a later generation is a later policy.
+bool already_applied(const Baseline& stored, const Baseline& authored) {
+  if (stored.state != authored.state || stored.generation < authored.generation) {
+    return false;
+  }
+  Baseline aligned = authored;
+  aligned.generation = stored.generation;
+  aligned.revision = stored.revision;
+  aligned.created_at = stored.created_at;
+  aligned.published_at = stored.published_at;
+  return aligned.content_digest() == stored.content_digest();
+}
+
 Digest subject_digest_for(const Cohort& cohort, const std::string& scope) {
   json::Value::Object members;
   members.emplace_back("scope", json::Value{scope});
@@ -86,6 +125,11 @@ Status replace_entry(RegistryT& registry, const IdT& id, ValueT value) {
 }  // namespace
 
 Status BaselineManager::publish_snapshot(Snapshot next) {
+  // An operation may be evaluated at an instant before the store was created. It
+  // does not make the store older than it is.
+  if (next.created_at.is_set() && next.updated_at < next.created_at) {
+    next.updated_at = next.created_at;
+  }
   Diagnostics diagnostics;
   Status valid = next.validate("/", diagnostics);
   if (!valid.has_value()) {
@@ -156,7 +200,7 @@ Result<std::unique_ptr<BaselineManager>> BaselineManager::open(const ManagerOpti
     return published.error();
   }
 
-  return std::move(manager);
+  return manager;
 }
 
 BaselineManager::~BaselineManager() = default;
@@ -169,7 +213,9 @@ ControlEpoch BaselineManager::control_epoch() const { return snapshot_now()->con
 CommitSequence BaselineManager::commit_sequence() const {
   return snapshot_now()->commit_sequence;
 }
-Digest BaselineManager::published_digest() const { return store_->published_digest(); }
+// Taken from the published snapshot, whose canonical bytes are what was committed:
+// the digest the store holds belongs to the writer.
+Digest BaselineManager::published_digest() const { return snapshot_now()->content_digest(); }
 
 Engine BaselineManager::engine_for(std::shared_ptr<const Snapshot> snapshot) {
   return Engine{std::move(snapshot)};
@@ -408,12 +454,11 @@ Result<std::vector<BaselineId>> BaselineManager::apply_policy_document(
   Snapshot next = *snapshot_now();
 
   std::vector<BaselineId> applied;
-  bool changed = false;
+  std::vector<Baseline> changed;
 
   for (const Baseline& authored : document.baselines()) {
     const Baseline* existing = next.baselines.find(authored.id);
-    if (existing != nullptr && existing->state == authored.state &&
-        existing->content_digest() == authored.content_digest()) {
+    if (existing != nullptr && already_applied(*existing, authored)) {
       // Re-applying an identical document is idempotent: nothing changes, so no
       // generation advances and no authorization is fenced.
       applied.push_back(authored.id);
@@ -427,13 +472,15 @@ Result<std::vector<BaselineId>> BaselineManager::apply_policy_document(
     if (!generation.has_value()) {
       return generation.error();
     }
-    baseline.generation = generation.value();
+    // The generation decides which baseline is authoritative, so the one the
+    // document states holds unless this store is already past it.
+    baseline.generation = std::max(authored.generation, generation.value());
     auto revision = advance_counter(existing != nullptr ? existing->revision : Revision{},
                                     "the baseline revision");
     if (!revision.has_value()) {
       return revision.error();
     }
-    baseline.revision = revision.value();
+    baseline.revision = std::max(authored.revision, revision.value());
     if (existing == nullptr) {
       baseline.created_at = context.now;
     }
@@ -441,16 +488,22 @@ Result<std::vector<BaselineId>> BaselineManager::apply_policy_document(
       baseline.published_at = context.now;
     }
 
-    Status put = replace_entry(next.baselines, authored.id, std::move(baseline));
+    changed.push_back(std::move(baseline));
+    applied.push_back(authored.id);
+  }
+  if (changed.empty()) {
+    return applied;
+  }
+  // The document takes effect as a whole: an entry is never judged against the
+  // state another entry of the same document replaces.
+  for (const Baseline& baseline : changed) {
+    next.baselines.erase(baseline.id);
+  }
+  for (Baseline& baseline : changed) {
+    Status put = next.baselines.put(std::move(baseline));
     if (!put.has_value()) {
       return put.error();
     }
-    changed = true;
-    applied.push_back(authored.id);
-  }
-
-  if (!changed) {
-    return applied;
   }
 
   auto policy = advance_counter(next.policy_generation, "the policy generation");
@@ -521,7 +574,7 @@ Result<ObservationOutcome> BaselineManager::observe(const ObserveRequest& reques
   Result<ObservationOutcome> outcome = [&]() -> Result<ObservationOutcome> {
     if (request.has_hardware) {
       HardwareObservation observation;
-      observation.id = ObservationId{request.asset.to_string() + ".profile"};
+      observation.id = ObservationId{derived_identity(request.asset.to_string() + ".profile")};
       observation.evidence = request.evidence;
       observation.asset = request.asset;
       observation.hardware = request.hardware;
@@ -532,8 +585,8 @@ Result<ObservationOutcome> BaselineManager::observe(const ObserveRequest& reques
       return next.observations.record(std::move(observation));
     }
     FirmwareObservation observation;
-    observation.id =
-        ObservationId{request.asset.to_string() + "." + request.component.to_string()};
+    observation.id = ObservationId{
+        derived_identity(request.asset.to_string() + "." + request.component.to_string())};
     observation.evidence = request.evidence;
     observation.asset = request.asset;
     observation.component = request.component;
@@ -800,13 +853,27 @@ Result<Cohort> BaselineManager::authorize_cohort(const CohortId& id, Revision re
     return make_error(ErrorCode::IdentityUnknownBaseline,
                       "cohort " + id.to_string() + " refers to an unknown baseline", "/baseline");
   }
-
+  if (!(existing->baseline_generation == baseline->generation)) {
+    return make_error(ErrorCode::AuthorityStaleGeneration,
+                      "cohort " + id.to_string() + " was created over baseline generation " +
+                          std::to_string(existing->baseline_generation.value_or(0u)) +
+                          " but the baseline is now at generation " +
+                          std::to_string(baseline->generation.value_or(0u)),
+                      "/baseline_generation");
+  }
+  if (baseline->state != BaselineState::Published) {
+    return make_error(ErrorCode::PolicyNoApplicableBaseline,
+                      "baseline " + baseline->id.to_string() + " is " +
+                          std::string{baseline_state_token(baseline->state)} +
+                          ", and only a published baseline is authority for a rollout",
+                      "/baseline");
+  }
   Cohort updated = *existing;
   updated.baseline_generation = baseline->generation;
   updated.baseline_digest = baseline->content_digest();
   updated.policy_generation = next.policy_generation;
   updated.authorized_epoch = next.control_epoch;
-  updated.plan = PlanId{id.to_string() + ".plan"};
+  updated.plan = PlanId{derived_identity(id.to_string() + ".plan")};
   updated.state = CohortState::Authorized;
   updated.stage_entered_at = context.now;
   auto next_revision = advance_counter(updated.revision, "the cohort revision");
@@ -1132,6 +1199,10 @@ Result<AuthorizationToken> BaselineManager::authorize_rollout(const CohortId& id
   if (!token.has_value()) {
     return token.error();
   }
+  if (const AuthorizationToken* granted = recorded_grant(next, token.value());
+      granted != nullptr) {
+    return *granted;
+  }
 
   auto recorded = next.authorizations.record(token.value());
   if (!recorded.has_value()) {
@@ -1169,6 +1240,10 @@ Result<AuthorizationToken> BaselineManager::authorize_rollback(const CohortId& i
   if (!token.has_value()) {
     return token.error();
   }
+  if (const AuthorizationToken* granted = recorded_grant(next, token.value());
+      granted != nullptr) {
+    return *granted;
+  }
 
   auto recorded = next.authorizations.record(token.value());
   if (!recorded.has_value()) {
@@ -1203,8 +1278,9 @@ Status BaselineManager::verify_token(const AuthorizationToken& token, const std:
                           token.binding.request.to_string() + " is recorded",
                       "/request");
   }
-  if (!(recorded->mac == token.mac) ||
-      !(recorded->binding.subject_digest == token.binding.subject_digest)) {
+  // An unsigned token proves nothing by itself, so every field of it has to be the
+  // recorded one.
+  if (recorded->to_string() != token.to_string()) {
     return make_error(ErrorCode::AuthorityNotAuthorized,
                       "the presented authorization does not match the recorded authorization for "
                       "request identity " +

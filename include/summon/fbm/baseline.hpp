@@ -64,13 +64,13 @@ struct ComponentRequirement {
   FirmwareVersion approved_version;
   // Versions that count as conformant. Always contains approved_version, sorted
   // and duplicate free.
-  std::vector<FirmwareVersion> conformant_versions;
+  std::vector<FirmwareVersion> conformant_versions{};
   // Ordered rollback targets, most preferred first. Disjoint from
   // conformant_versions: a version cannot be both the thing to leave and the
   // thing to return to.
-  std::vector<FirmwareVersion> rollback_targets;
+  std::vector<FirmwareVersion> rollback_targets{};
   // How old evidence for this component may be. Stated explicitly.
-  FreshnessBound freshness;
+  FreshnessBound freshness{};
 
   bool is_conformant(const FirmwareVersion& version) const;
   bool is_rollback_target(const FirmwareVersion& version) const;
